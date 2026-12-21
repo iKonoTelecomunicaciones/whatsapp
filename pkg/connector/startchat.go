@@ -63,6 +63,11 @@ type cacheEntry struct {
 
 var isOnWhatsappCache = exsync.NewMap[string, cacheEntry]()
 
+//type isOnWhatsappCacheEntry struct {
+//	jid types.JID
+//	ts  time.Time
+//}
+
 func (wa *WhatsAppClient) validateIdentifer(ctx context.Context, number string) (types.JID, error) {
 	if strings.HasSuffix(number, "@"+types.BotServer) || strings.HasSuffix(number, "@"+types.HiddenUserServer) {
 		return types.ParseJID(number)
@@ -75,12 +80,18 @@ func (wa *WhatsAppClient) validateIdentifer(ctx context.Context, number string) 
 	}
 	if looksLikeWhatsAppUsername(number) {
 		return wa.resolveUsername(ctx, number)
+	}
+	number, err := bridgev2.CleanNonInternationalPhoneNumber(number)
+	if err != nil {
+		return types.EmptyJID, bridgev2.WrapRespErr(err, mautrix.MInvalidParam)
+	} else if strings.TrimPrefix(number, "+") == "" {
+		return types.EmptyJID, bridgev2.WrapRespErr(errors.New("phone number must contain numbers"), mautrix.MInvalidParam)
 	} else if wa.Client == nil || !wa.Client.IsLoggedIn() {
 		return types.EmptyJID, bridgev2.ErrNotLoggedIn
 	} else if entry, ok := isOnWhatsappCache.Get(number); ok && time.Since(entry.ts) < 4*time.Hour {
 		return entry.jid, nil
 	} else if resp, err := wa.Client.IsOnWhatsApp(ctx, []string{number}); err != nil {
-		return types.EmptyJID, fmt.Errorf("failed to check if number is on WhatsApp: %w", err)
+		return types.EmptyJID, wrapWhatsAppRespError(fmt.Errorf("failed to check if number is on WhatsApp: %w", err))
 	} else if len(resp) == 0 {
 		return types.EmptyJID, fmt.Errorf("the server did not respond to the query")
 	} else if !resp[0].IsIn {
@@ -171,7 +182,7 @@ func (wa *WhatsAppClient) startChatPNToLID(ctx context.Context, jid types.JID) (
 		} else if lid.IsEmpty() {
 			resp, err := wa.Client.GetUserInfo(ctx, []types.JID{jid})
 			if err != nil {
-				return jid, fmt.Errorf("failed to get user info for phone number: %w", err)
+				return jid, wrapWhatsAppRespError(fmt.Errorf("failed to get user info for phone number: %w", err))
 			} else if info, ok := resp[jid]; !ok {
 				return jid, fmt.Errorf("server didn't return user info for phone number")
 			} else if info.LID.IsEmpty() {
@@ -219,11 +230,16 @@ func (wa *WhatsAppClient) ResolveIdentifier(ctx context.Context, identifier stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ghost: %w", err)
 	}
+	userInfo, err := wa.getUserInfo(ctx, jid, "", false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user info: %w", err)
+	}
 
 	return &bridgev2.ResolveIdentifierResponse{
-		Ghost:  ghost,
-		UserID: waid.MakeUserID(jid),
-		Chat:   wa.makeCreateChatResponse(ctx, jid, origJID),
+		Ghost:    ghost,
+		UserID:   waid.MakeUserID(jid),
+		UserInfo: userInfo,
+		Chat:     wa.makeCreateChatResponse(ctx, jid, origJID),
 	}, nil
 }
 
@@ -281,7 +297,7 @@ func (wa *WhatsAppClient) getContactList(ctx context.Context, filter string, onl
 		resp = append(resp, &bridgev2.ResolveIdentifierResponse{
 			Ghost:    ghost,
 			UserID:   waid.MakeUserID(jid),
-			UserInfo: wa.contactToUserInfo(ctx, jid, contactInfo, false),
+			UserInfo: wa.contactToUserInfo(ctx, jid, contactInfo, "", false),
 			Chat:     chatResp,
 		})
 	}
@@ -330,7 +346,7 @@ func (wa *WhatsAppClient) CreateGroup(ctx context.Context, params *bridgev2.Grou
 	}
 	resp, err := wa.Client.CreateGroup(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create group: %w", err)
+		return nil, wrapWhatsAppRespError(fmt.Errorf("failed to create group: %w", err))
 	}
 	failedParticipants := make(map[networkid.UserID]*bridgev2.CreateChatFailedParticipant)
 	filteredParticipants := resp.Participants[:0]

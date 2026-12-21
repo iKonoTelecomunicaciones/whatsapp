@@ -738,7 +738,7 @@ func legacyProvSetPowerlevels(w http.ResponseWriter, r *http.Request) {
 	// Change the power level of the user
 	powerLevels.Users[id.UserID(userID)] = powerLevel
 
-	botIntent := m.Bridge.Matrix.BotIntent()
+	botIntent := m.Bridge.Bot
 
 	content := event.Content{
 		Parsed: &powerLevels,

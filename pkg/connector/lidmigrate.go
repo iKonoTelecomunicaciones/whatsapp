@@ -18,9 +18,11 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/types"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
@@ -28,11 +30,15 @@ import (
 	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2/networkid"
 	"github.com/iKonoTelecomunicaciones/go/event"
+	"github.com/iKonoTelecomunicaciones/go/id"
 
 	"github.com/iKonoTelecomunicaciones/whatsapp/pkg/waid"
 )
 
 func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg networkid.MessageID, evt bridgev2.RemoteEventWithTargetMessage) (alts []networkid.MessageID, err error) {
+	if targetMsg == "" {
+		return nil, nil
+	}
 	parsed, err := waid.ParseMessageID(targetMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse target message ID: %w", err)
@@ -47,6 +53,8 @@ func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg ne
 		if err != nil {
 			return nil, err
 		}
+	} else if parsed.Chat == types.NewMetaAIJID {
+		altChat = types.MetaAIJID
 	}
 	if !altSender.IsEmpty() {
 		altSenderID := *parsed
@@ -58,10 +66,32 @@ func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg ne
 		altChatID.Chat = altChat
 		if altSender.Server == types.DefaultUserServer {
 			altChatID.Sender = altSender
+		} else if parsed.Sender == types.NewMetaAIJID {
+			altChatID.Sender = types.MetaAIJID
 		}
 		alts = append(alts, altChatID.String())
 	}
 	return
+}
+
+func (wa *WhatsAppClient) FindAltPortalKeys(ctx context.Context, portalKey networkid.PortalKey) ([]networkid.PortalKey, error) {
+	parsed, err := waid.ParsePortalID(portalKey.ID)
+	if err != nil {
+		return nil, err
+	}
+	var altChat types.JID
+	if parsed.Server == types.HiddenUserServer {
+		altChat, err = wa.GetStore().LIDs.GetPNForLID(ctx, parsed)
+		if err != nil {
+			return nil, err
+		}
+	} else if parsed == types.NewMetaAIJID {
+		altChat = types.MetaAIJID
+	}
+	if altChat.IsEmpty() {
+		return nil, nil
+	}
+	return []networkid.PortalKey{{ID: waid.MakePortalID(altChat), Receiver: portalKey.Receiver}}, nil
 }
 
 func (wa *WhatsAppClient) checkAllPhonesInMessage(ctx context.Context, info *types.MessageSource) (ok bool) {
@@ -102,12 +132,6 @@ func (wa *WhatsAppClient) reIDPhoneDMToLIDIfNeeded(ctx context.Context, pn types
 }
 
 func (wa *WhatsAppConnector) reIDPhoneDMToLID(ctx context.Context, pn, lid types.JID, receiver networkid.UserLoginID) (bridgev2.ReIDResult, error) {
-	log := zerolog.Ctx(ctx).With().
-		Str("action", "re-id phone dm to lid").
-		Str("phone_portal_id", string(waid.MakePortalID(pn))).
-		Str("lid_portal_id", string(waid.MakePortalID(lid))).
-		Str("receiver", string(receiver)).
-		Logger()
 	pnKey := networkid.PortalKey{
 		ID:       waid.MakePortalID(pn),
 		Receiver: receiver,
@@ -119,10 +143,6 @@ func (wa *WhatsAppConnector) reIDPhoneDMToLID(ctx context.Context, pn, lid types
 	result, portal, err := wa.Bridge.ReIDPortal(ctx, pnKey, lidKey)
 	if err != nil {
 		return result, err
-	}
-	if result != bridgev2.ReIDResultSourceReIDd && result != bridgev2.ReIDResultTargetDeletedAndSourceReIDd {
-		log.Debug().Stringer("result", result).Msg("Re-ID portal finished without updating this portal row")
-		return result, nil
 	}
 	if result == bridgev2.ReIDResultSourceReIDd || result == bridgev2.ReIDResultTargetDeletedAndSourceReIDd {
 		var pnGhost, lidGhost *bridgev2.Ghost
@@ -156,13 +176,6 @@ func (wa *WhatsAppConnector) reIDPhoneDMToLID(ctx context.Context, pn, lid types
 			return result, fmt.Errorf("failed to send join event for LID ghost: %w", err)
 		}
 		portal.OtherUserID = lidGhost.ID
-		if portal.Relay == nil && portal.RelayLoginID != "" {
-			log.Warn().
-				Str("relay_login_id", string(portal.RelayLoginID)).
-				Object("portal_key", portal.PortalKey).
-				Msg("Clearing dangling relay login before saving portal after re-ID")
-			portal.RelayLoginID = ""
-		}
 		err = portal.Save(ctx)
 		if err != nil {
 			return result, fmt.Errorf("failed to save portal after re-ID: %w", err)
@@ -190,45 +203,27 @@ func (wa *WhatsAppConnector) migrateToLIDDMs(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to get phone number portals: %w", err)
 	}
-	var updatedPortals, missingLID, failedReID, skippedPortals int
+	var updatedPortals, missingLID int
 	for _, key := range pnPortalKeys {
 		pnJID, err := waid.ParsePortalID(key.ID)
 		if err != nil {
-			skippedPortals++
-			log.Warn().Err(err).Str("portal_id", string(key.ID)).Str("receiver", string(key.Receiver)).
-				Msg("Skipping phone DM portal: failed to parse portal ID")
+			log.Warn().Err(err).Str("portal_id", string(key.ID)).Msg("Failed to parse portal ID")
 			continue
 		} else if pnJID.Server != types.DefaultUserServer {
-			skippedPortals++
-			log.Debug().
-				Str("portal_id", string(key.ID)).
-				Stringer("parsed_jid", pnJID).
-				Msg("Skipping portal ID that is not a phone-number JID")
 			continue
 		}
 		lid, err := wa.DeviceStore.LIDMap.GetLIDForPN(ctx, pnJID)
 		if err != nil {
-			failedReID++
-			wa.unmigratedDMs.Add(key)
-			log.Err(err).Object("portal_key", key).Stringer("pn", pnJID).
-				Msg("Failed to look up LID for phone DM portal")
-			continue
+			return fmt.Errorf("failed to get LID for PN portal %s: %w", key.ID, err)
 		} else if lid.IsEmpty() {
-			log.Warn().Stringer("pn", pnJID).Msg("No LID for PN portal")
+			log.Debug().Stringer("pn", pnJID).Msg("No LID for PN portal")
 			wa.unmigratedDMs.Add(key)
 			missingLID++
 			continue
 		}
 		res, err := wa.reIDPhoneDMToLID(ctx, pnJID, lid, key.Receiver)
 		if err != nil {
-			failedReID++
-			wa.unmigratedDMs.Add(key)
-			log.Err(err).
-				Stringer("pn", pnJID).
-				Stringer("lid", lid).
-				Object("portal_key", key).
-				Msg("Failed to re-ID phone number DM portal, will retry later")
-			continue
+			return fmt.Errorf("failed to re-ID %s to %s: %w", pnJID, lid, err)
 		}
 		updatedPortals++
 		log.Info().
@@ -242,16 +237,168 @@ func (wa *WhatsAppConnector) migrateToLIDDMs(ctx context.Context) error {
 		Int("total_pn_portals", len(pnPortalKeys)).
 		Int("missing_lid", missingLID).
 		Msg("Finished re-IDing phone number DM portals")
-	if failedReID > 0 {
-		log.Warn().Int("failed_re_id", failedReID).
-			Msg("Phone DM LID migration had failures; whatsapp_lid_dms_migrated not set, will retry on next startup")
-	} else if missingLID > 0 {
-		log.Warn().Int("missing_lid", missingLID).
-			Msg("Some phone DM portals still lack LID mappings; marked complete but they remain in unmigrated set for events")
-		wa.Bridge.DB.KV.Set(ctx, "whatsapp_lid_dms_migrated", "true")
-	} else {
-		log.Info().Msg("All phone-number DM portals migrated to LIDs; marked whatsapp_lid_dms_migrated")
-		wa.Bridge.DB.KV.Set(ctx, "whatsapp_lid_dms_migrated", "true")
+	wa.Bridge.DB.KV.Set(ctx, "whatsapp_lid_dms_migrated", "true")
+	return nil
+}
+
+func (wa *WhatsAppConnector) migrateMetaAIPortals(ctx context.Context) error {
+	if wa.Bridge.Background || wa.Bridge.DB.KV.Get(ctx, "whatsapp_meta_ai_portals_migrated") == "true" {
+		return nil
+	}
+	log := zerolog.Ctx(ctx).With().Str("action", "migrate meta ai portals").Logger()
+	const findMetaAIPortals = "SELECT id, receiver FROM portal WHERE bridge_id=$1 AND id=$2"
+	portalKeys, err := scanPortalKey.NewRowIter(wa.Bridge.DB.Query(ctx, findMetaAIPortals, wa.Bridge.ID, waid.MakePortalID(types.MetaAIJID))).AsList()
+	if err != nil {
+		return fmt.Errorf("failed to get Meta AI portals: %w", err)
+	}
+	for _, key := range portalKeys {
+		res, err := wa.reIDPhoneDMToLID(ctx, types.MetaAIJID, types.NewMetaAIJID, key.Receiver)
+		if err != nil {
+			return fmt.Errorf("failed to re-ID Meta AI portal for %s: %w", key.Receiver, err)
+		}
+		log.Info().
+			Str("receiver", string(key.Receiver)).
+			Stringer("result", res).
+			Msg("Re-ID'd Meta AI phone number portal")
+	}
+	wa.Bridge.DB.KV.Set(ctx, "whatsapp_meta_ai_portals_migrated", "true")
+	return nil
+}
+
+func (wa *WhatsAppConnector) syncMismatchingGhosts(ctx context.Context) error {
+	if wa.Bridge.Background || wa.Bridge.DB.KV.Get(ctx, "whatsapp_lid_avatars_resynced") == "true" {
+		return nil
+	}
+	const findMismatchingGhosts = `
+		SELECT id
+		FROM ghost
+		WHERE bridge_id=$1
+		  AND id LIKE 'lid-%'
+		  AND avatar_mxc=''
+		  AND EXISTS (
+		  	SELECT pnghost.avatar_mxc
+		  	FROM ghost pnghost
+		  	WHERE pnghost.bridge_id=$1
+		  	  AND pnghost.id=(SELECT pn FROM whatsmeow_lid_map WHERE lid=replace(ghost.id, 'lid-', ''))
+		  	  AND pnghost.avatar_mxc<>''
+		  )
+	`
+	var scanGhostID = dbutil.ConvertRowFn[networkid.UserID](dbutil.ScanSingleColumn[networkid.UserID])
+	ghostIDs, err := scanGhostID.NewRowIter(wa.Bridge.DB.Query(ctx, findMismatchingGhosts, wa.Bridge.ID)).AsList()
+	if err != nil {
+		return fmt.Errorf("failed to get mismatching ghosts: %w", err)
+	}
+	for _, ghostID := range ghostIDs {
+		lid := waid.ParseUserID(ghostID)
+		pn, err := wa.DeviceStore.LIDMap.GetPNForLID(ctx, lid)
+		if err != nil {
+			return fmt.Errorf("failed to get PN for LID %s: %w", lid, err)
+		} else if pn.IsEmpty() {
+			zerolog.Ctx(ctx).Warn().Stringer("lid", lid).Msg("No PN for LID")
+			continue
+		}
+		pnGhost, err := wa.Bridge.GetGhostByID(ctx, waid.MakeUserID(pn))
+		if err != nil {
+			return fmt.Errorf("failed to get PN ghost for %s: %w", pn, err)
+		}
+		lidGhost, err := wa.Bridge.GetGhostByID(ctx, ghostID)
+		if err != nil {
+			return fmt.Errorf("failed to get LID ghost for %s: %w", ghostID, err)
+		}
+		if lidGhost.AvatarMXC != "" || pnGhost.AvatarMXC == "" {
+			continue
+		}
+		zerolog.Ctx(ctx).Debug().
+			Stringer("pn", pn).
+			Stringer("lid", lid).
+			Str("pn_ghost_avatar", string(pnGhost.AvatarMXC)).
+			Str("lid_ghost_avatar", string(lidGhost.AvatarMXC)).
+			Str("pn_ghost_name", pnGhost.Name).
+			Str("lid_ghost_name", lidGhost.Name).
+			Msg("Updating LID ghost avatar")
+		lidGhost.UpdateInfo(ctx, makeInfoFromGhost(pnGhost))
+	}
+	wa.Bridge.DB.KV.Set(ctx, "whatsapp_lid_avatars_resynced", "true")
+	return nil
+}
+
+func (wa *WhatsAppConnector) removeRejoinedPNGhosts(ctx context.Context) error {
+	if wa.Bridge.Background || wa.Bridge.DB.KV.Get(ctx, "whatsapp_lid_dm_pn_ghosts_removed_v2") == "true" {
+		return nil
+	}
+	stateGetter, ok := wa.Bridge.Matrix.(bridgev2.MatrixConnectorWithArbitraryRoomState)
+	if !ok {
+		return nil
+	}
+	log := zerolog.Ctx(ctx).With().Str("action", "remove rejoined pn ghosts").Logger()
+	const findLIDPortals = "SELECT id, mxid FROM portal WHERE bridge_id=$1 AND room_type='dm' AND id LIKE '%@lid' AND mxid IS NOT NULL"
+	lidPortals, err := scanLIDPortal.NewRowIter(wa.Bridge.DB.Query(ctx, findLIDPortals, wa.Bridge.ID)).AsList()
+	if err != nil {
+		return fmt.Errorf("failed to get LID portals: %w", err)
+	}
+	var removed, failed int
+	for _, portal := range lidPortals {
+		lid, err := waid.ParsePortalID(portal.ID)
+		if err != nil || lid.Server != types.HiddenUserServer {
+			continue
+		}
+		pn, err := wa.DeviceStore.LIDMap.GetPNForLID(ctx, lid)
+		if err != nil {
+			return fmt.Errorf("failed to get PN for LID portal %s: %w", portal.ID, err)
+		} else if pn.IsEmpty() {
+			continue
+		}
+		pnUserID := waid.MakeUserID(pn)
+		memberEvt, err := stateGetter.GetStateEvent(ctx, portal.MXID, event.StateMember, wa.Bridge.Matrix.FormatGhostMXID(pnUserID).String())
+		if errors.Is(err, mautrix.MNotFound) || errors.Is(err, mautrix.MForbidden) {
+			continue
+		} else if err != nil {
+			log.Warn().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to get PN ghost membership")
+			failed++
+			continue
+		} else if memberEvt == nil || memberEvt.Content.AsMember().Membership != event.MembershipJoin {
+			continue
+		}
+		pnGhost, err := wa.Bridge.GetGhostByID(ctx, pnUserID)
+		if err != nil {
+			return fmt.Errorf("failed to get PN ghost for %s: %w", pn, err)
+		}
+		_, err = pnGhost.Intent.SendState(ctx, portal.MXID, event.StateMember, pnGhost.Intent.GetMXID().String(), &event.Content{
+			Parsed: &event.MemberEventContent{Membership: event.MembershipLeave, Reason: "Migrating to LIDs"},
+			Raw:    map[string]any{"com.beeper.exclude_from_timeline": true},
+		}, time.Time{})
+		if err != nil {
+			log.Err(err).Stringer("room_id", portal.MXID).Stringer("pn", pn).Msg("Failed to remove PN ghost from LID DM")
+			if !errors.Is(err, mautrix.MForbidden) && !errors.Is(err, mautrix.MNotFound) {
+				failed++
+			}
+			continue
+		}
+		log.Debug().
+			Stringer("room_id", portal.MXID).
+			Stringer("pn", pn).
+			Stringer("join_sender", memberEvt.Sender).
+			Time("join_ts", time.UnixMilli(memberEvt.Timestamp)).
+			Msg("Removed PN ghost from LID DM")
+		removed++
+	}
+	log.Info().
+		Int("removed_ghosts", removed).
+		Int("failed", failed).
+		Int("total_lid_portals", len(lidPortals)).
+		Msg("Finished removing rejoined PN ghosts from LID DMs")
+	if failed == 0 && ctx.Err() == nil {
+		wa.Bridge.DB.KV.Set(ctx, "whatsapp_lid_dm_pn_ghosts_removed_v2", "true")
 	}
 	return nil
 }
+
+type lidPortal struct {
+	ID   networkid.PortalID
+	MXID id.RoomID
+}
+
+var scanLIDPortal = dbutil.ConvertRowFn[lidPortal](func(row dbutil.Scannable) (portal lidPortal, err error) {
+	err = row.Scan(&portal.ID, &portal.MXID)
+	return
+})

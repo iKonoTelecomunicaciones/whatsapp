@@ -3,7 +3,11 @@ FROM golang:1-alpine3.22 AS builder
 RUN apk add --no-cache git ca-certificates build-base su-exec olm-dev ffmpeg su-exec \
     ca-certificates olm bash jq yq curl
 
+ENV GOEXPERIMENT=jsonv2
+
 COPY . /build
+COPY --from=golib . /build/golib
+COPY --from=whatsmeow . /build/whatsmeow
 WORKDIR /build
 RUN ./build.sh
 

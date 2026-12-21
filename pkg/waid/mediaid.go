@@ -26,6 +26,7 @@ import (
 
 	"github.com/iKonoTelecomunicaciones/go/bridgev2/networkid"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/types"
+	"go.mau.fi/util/random"
 )
 
 const (
@@ -36,9 +37,9 @@ const (
 	mediaIDTypeStickerPackItem = 252
 )
 
-func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, receiver networkid.UserLoginID, version []byte) networkid.MediaID {
+func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, receiver networkid.UserLoginID, version []byte, partID networkid.PartID) networkid.MediaID {
 	compactChat := compactJID(messageInfo.Chat.ToNonAD())
-	compactSender := compactJID(messageInfo.Sender.ToNonAD())
+	compactSender := compactJID(pickMessageIDSender(messageInfo.Chat, messageInfo.Sender, messageInfo.SenderAlt).ToNonAD())
 	receiverID := compactJID(ParseUserLoginID(receiver, 0))
 	var compactID []byte
 	if idOverride != "" {
@@ -46,7 +47,7 @@ func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, rec
 	} else {
 		compactID = compactMsgID(messageInfo.ID)
 	}
-	mediaID := make([]byte, 0, 6+len(compactChat)+len(compactSender)+len(receiverID)+len(compactID)+len(version))
+	mediaID := make([]byte, 0, 7+len(compactChat)+len(compactSender)+len(receiverID)+len(compactID)+len(version)+len(partID))
 	mediaID = append(mediaID, mediaIDTypeMessage)
 	mediaID = append(mediaID, byte(len(compactChat)))
 	mediaID = append(mediaID, compactChat...)
@@ -58,6 +59,10 @@ func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, rec
 	mediaID = append(mediaID, compactID...)
 	mediaID = append(mediaID, byte(len(version)))
 	mediaID = append(mediaID, version...)
+	if partID != "" {
+		mediaID = append(mediaID, byte(len(partID)))
+		mediaID = append(mediaID, partID...)
+	}
 	return mediaID
 }
 
@@ -85,6 +90,16 @@ type AvatarMediaInfo struct {
 	Community bool
 }
 
+const RandomAvatarIDPrefix = "mxwa-lazy-avatar-"
+
+func MakeRandomAvatarID() string {
+	return RandomAvatarIDPrefix + random.String(8)
+}
+
+func (ami *AvatarMediaInfo) IsRandom() bool {
+	return ami != nil && strings.HasPrefix(ami.AvatarID, RandomAvatarIDPrefix)
+}
+
 func MakeStickerPackMediaID(packID string, fileHash []byte, receiver networkid.UserLoginID) networkid.MediaID {
 	receiverID := compactJID(ParseUserLoginID(receiver, 0))
 	mediaID := make([]byte, 0, 4+len(packID)+len(fileHash)+len(receiverID))
@@ -108,6 +123,7 @@ type ParsedMediaID struct {
 	Avatar    *AvatarMediaInfo
 	Sticker   *StickerPackMediaInfo
 	UserLogin networkid.UserLoginID
+	PartID    networkid.PartID
 }
 
 func ParseMediaID(mediaID networkid.MediaID) (*ParsedMediaID, error) {
@@ -145,6 +161,13 @@ func ParseMediaID(mediaID networkid.MediaID) (*ParsedMediaID, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse version: %w", err)
 			}
+		}
+		if len(mediaID) > 0 {
+			partID, err := readCompact(&mediaID, parseString)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse part ID: %w", err)
+			}
+			parsed.PartID = networkid.PartID(partID)
 		}
 		parsed.UserLogin = MakeUserLoginID(receiverID)
 	case mediaIDTypeAvatar, mediaIDTypeCommunityAvatar:
@@ -204,10 +227,12 @@ func isUpperHex(str string) bool {
 }
 
 const (
-	compactJIDRawString   = 0
-	compactJIDUserInt     = 1
-	compactJIDUserDevice  = 2
-	compactJIDGroupString = 3
+	compactJIDRawString     = 0
+	compactJIDUserInt       = 1
+	compactJIDUserDevice    = 2
+	compactJIDGroupString   = 3
+	compactJIDNewsletterInt = 4
+	compactJIDLIDInt        = 5
 
 	compactMsgIDRawString = 0
 	compactMsgIDUpperHex  = 1
@@ -245,7 +270,7 @@ func compactJID(jid types.JID) []byte {
 				return binary.BigEndian.AppendUint64([]byte{compactJIDUserInt}, userInt)
 			} else {
 				data := make([]byte, 1, 1+8+2)
-				data[1] = compactJIDUserDevice
+				data[0] = compactJIDUserDevice
 				data = binary.BigEndian.AppendUint64(data, userInt)
 				data = binary.BigEndian.AppendUint16(data, jid.Device)
 				return data
@@ -253,6 +278,16 @@ func compactJID(jid types.JID) []byte {
 		}
 	} else if jid.Server == types.GroupServer {
 		return append([]byte{compactJIDGroupString}, jid.User...)
+	} else if jid.Server == types.HiddenUserServer && jid.Device == 0 {
+		lidInt, err := strconv.ParseUint(jid.User, 10, 64)
+		if err == nil {
+			return binary.BigEndian.AppendUint64([]byte{compactJIDLIDInt}, lidInt)
+		}
+	} else if jid.Server == types.NewsletterServer {
+		newsletterInt, err := strconv.ParseUint(jid.User, 10, 64)
+		if err == nil {
+			return binary.BigEndian.AppendUint64([]byte{compactJIDNewsletterInt}, newsletterInt)
+		}
 	}
 	return append([]byte{compactJIDRawString}, []byte(jid.String())...)
 }
@@ -286,6 +321,22 @@ func parseCompactJID(jid []byte) (types.JID, error) {
 		return types.JID{
 			User:   string(jid[1:]),
 			Server: types.GroupServer,
+		}, nil
+	case compactJIDNewsletterInt:
+		if len(jid) != 9 {
+			return types.EmptyJID, fmt.Errorf("invalid compact newsletter JID length")
+		}
+		return types.JID{
+			User:   strconv.FormatUint(binary.BigEndian.Uint64(jid[1:]), 10),
+			Server: types.NewsletterServer,
+		}, nil
+	case compactJIDLIDInt:
+		if len(jid) != 9 {
+			return types.EmptyJID, fmt.Errorf("invalid compact LID JID length")
+		}
+		return types.JID{
+			User:   strconv.FormatUint(binary.BigEndian.Uint64(jid[1:]), 10),
+			Server: types.HiddenUserServer,
 		}, nil
 	default:
 		return types.EmptyJID, fmt.Errorf("invalid compact JID type")
