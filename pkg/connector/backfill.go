@@ -1,9 +1,16 @@
 package connector
 
 import (
+	"bytes"
+	"cmp"
+	"compress/flate"
+	"compress/zlib"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,17 +18,25 @@ import (
 	"sync/atomic"
 	"time"
 
+	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2/database"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2/networkid"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2/simplevent"
+	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/whatsmeow"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/proto/waE2E"
+	"github.com/iKonoTelecomunicaciones/whatsmeow/proto/waGroupHistory"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/proto/waHistorySync"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/proto/waWeb"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/types"
+	"github.com/iKonoTelecomunicaciones/whatsmeow/types/events"
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exmaps"
+	"go.mau.fi/util/exslices"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iKonoTelecomunicaciones/whatsapp/pkg/connector/wadb"
@@ -61,8 +76,9 @@ func (wa *WhatsAppClient) historySyncLoop(ctx context.Context) {
 			}
 		}
 	}()
+	var lastFailedRowID, failedAttempts int
 	for {
-		var resetTimer bool
+		var resetTimer, errored bool
 		select {
 		case <-wa.historySyncWakeup:
 			dispatchTimer.Stop()
@@ -72,11 +88,30 @@ func (wa *WhatsAppClient) historySyncLoop(ctx context.Context) {
 			} else if notif == nil {
 				wa.UserLogin.Log.Debug().Msg("No more queued history sync notifications")
 			} else {
-				resetTimer = wa.downloadAndSaveWAHistorySyncData(ctx, notif, rowid)
+				if rowid != lastFailedRowID {
+					failedAttempts = 0
+				}
+				var badBlob bool
+				resetTimer, errored, badBlob = wa.downloadAndSaveWAHistorySyncData(ctx, notif, rowid, failedAttempts)
 				// Continue waking up the loop until all queued notifications are processed
 				select {
 				case wa.historySyncWakeup <- struct{}{}:
 				default:
+				}
+				if badBlob {
+					lastFailedRowID = rowid
+					failedAttempts++
+				} else {
+					lastFailedRowID = 0
+				}
+				if errored {
+					wa.UserLogin.Log.Debug().Msg("Temporarily stopping history sync loop after error")
+					select {
+					case <-time.After(1 * time.Minute):
+					case <-ctx.Done():
+						wa.UserLogin.Log.Debug().Msg("Stopping main history sync loop")
+						return
+					}
 				}
 			}
 		case <-ctx.Done():
@@ -85,6 +120,16 @@ func (wa *WhatsAppClient) historySyncLoop(ctx context.Context) {
 		}
 		if resetTimer {
 			timerPending.Store(true)
+			wa.historySyncPortalLock.Lock()
+			wa.historySyncPortalGen++
+			if meta := wa.UserLogin.Metadata.(*waid.UserLoginMetadata); !meta.HistorySyncPortalsNeedCreating {
+				meta.HistorySyncPortalsNeedCreating = true
+				err := wa.UserLogin.Save(ctx)
+				if err != nil {
+					wa.UserLogin.Log.Err(err).Msg("Failed to save user login history sync portals need creating flag")
+				}
+			}
+			wa.historySyncPortalLock.Unlock()
 		}
 		if timerPending.Load() {
 			dispatchTimer.Reset(wa.Main.Config.HistorySync.DispatchWait)
@@ -98,6 +143,9 @@ func (wa *WhatsAppClient) saveWAHistorySyncNotification(ctx context.Context, evt
 		wa.UserLogin.Log.Err(err).Msg("Failed to store history sync notification in queue")
 		return
 	}
+	if evt.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+		wa.markOnDemandHistorySyncRequestAnswered(evt.GetPeerDataRequestSessionID())
+	}
 	wa.UserLogin.Log.Debug().
 		Stringer("sync_type", evt.GetSyncType()).
 		Uint32("chunk_order", evt.GetChunkOrder()).
@@ -109,13 +157,41 @@ func (wa *WhatsAppClient) saveWAHistorySyncNotification(ctx context.Context, evt
 	}
 }
 
-func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, evt *waE2E.HistorySyncNotification, rowid int) (resetTimer bool) {
+const maxHistorySyncDownloadAttempts = 10
+
+func isCorruptHistorySyncBlob(err error) bool {
+	if errors.Is(err, whatsmeow.ErrInvalidMediaHMAC) ||
+		errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256) ||
+		errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
+		return true
+	}
+	errStr := err.Error()
+	if !strings.HasPrefix(errStr, "failed to decompress: ") && !strings.HasPrefix(errStr, "failed to prepare to decompress: ") {
+		return false
+	}
+	var corruptErr flate.CorruptInputError
+	return errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, zlib.ErrChecksum) ||
+		errors.Is(err, zlib.ErrHeader) ||
+		errors.Is(err, zlib.ErrDictionary) ||
+		errors.As(err, &corruptErr)
+}
+
+func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, evt *waE2E.HistorySyncNotification, rowid, failedAttempts int) (resetTimer, errored, badBlob bool) {
 	log := wa.UserLogin.Log.With().
 		Str("action", "download history sync").
 		Stringer("sync_type", evt.GetSyncType()).
 		Uint32("chunk_order", evt.GetChunkOrder()).
 		Uint32("progress", evt.GetProgress()).
 		Logger()
+	defer func() {
+		if v := recover(); v != nil {
+			log.Err(exerrors.RecoverToError(v)).
+				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+				Msg("History sync saving panicked")
+			errored = true
+		}
+	}()
 	log.Debug().
 		Int64("oldest_msg_in_chunk_ts", evt.GetOldestMsgInChunkTimestampSec()).
 		Any("full_request_meta", evt.GetFullHistorySyncOnDemandRequestMetadata()).
@@ -123,11 +199,28 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		Str("peer_data_request_session_id", evt.GetPeerDataRequestSessionID()).
 		Msg("Downloading history sync")
 	blob, err := wa.Client.DownloadHistorySync(log.WithContext(ctx), evt, true)
-	if err != nil {
+	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+		log.Err(err).Msg("History sync blob is no longer available, dropping notification")
+		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
+			log.Err(err).Msg("Failed to delete queued history sync notification")
+			errored = true
+		}
+		return
+	} else if err != nil && isCorruptHistorySyncBlob(err) && failedAttempts+1 >= maxHistorySyncDownloadAttempts {
+		log.Err(err).Int("attempts", failedAttempts+1).Msg("Failed to download history sync too many times, dropping notification")
+		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
+			log.Err(err).Msg("Failed to delete queued history sync notification")
+			errored = true
+		}
+		return
+	} else if err != nil {
 		log.Err(err).Msg("Failed to download history sync")
+		errored = true
+		badBlob = isCorruptHistorySyncBlob(err)
 		return
 	}
 	if blob.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
 		wa.handleOnDemandHistorySync(ctx, blob)
 		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued on-demand history sync notification")
@@ -138,8 +231,9 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		}
 		return
 	}
+	pnToLID := wa.getHistorySyncChatLIDs(log.WithContext(ctx), blob)
 	err = wa.Main.DB.DoTxn(ctx, nil, func(ctx context.Context) (innerErr error) {
-		innerErr = wa.handleWAHistorySync(ctx, evt, blob, true)
+		innerErr = wa.handleWAHistorySync(ctx, evt, blob, pnToLID, true)
 		if innerErr != nil {
 			return
 		}
@@ -151,6 +245,7 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	})
 	if err != nil {
 		log.Err(err).Msg("Failed to store history sync notification data")
+		errored = true
 	} else {
 		resetTimer = blob.GetSyncType() == waHistorySync.HistorySync_INITIAL_BOOTSTRAP ||
 			blob.GetSyncType() == waHistorySync.HistorySync_RECENT ||
@@ -165,10 +260,30 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	return
 }
 
+func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHistorySync.HistorySync) map[types.JID]types.JID {
+	var pns []types.JID
+	for _, conv := range evt.GetConversations() {
+		jid, err := types.ParseJID(conv.GetID())
+		if err == nil && jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
+			pns = append(pns, jid)
+		}
+	}
+	if len(pns) == 0 {
+		return nil
+	}
+	pnToLID, err := wa.GetStore().LIDs.GetManyLIDsForPNs(ctx, pns)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Int("pn_count", len(pns)).Msg("Failed to get LIDs for phone numbers in history sync")
+		return nil
+	}
+	return pnToLID
+}
+
 func (wa *WhatsAppClient) handleWAHistorySync(
 	ctx context.Context,
 	notif *waE2E.HistorySyncNotification,
 	evt *waHistorySync.HistorySync,
+	pnToLID map[types.JID]types.JID,
 	stopOnError bool,
 ) error {
 	if evt == nil || evt.SyncType == nil {
@@ -226,40 +341,65 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 		} else if jid.Server == types.BroadcastServer {
 			log.Debug().Stringer("chat_jid", jid).Msg("Skipping broadcast list in history sync")
 			continue
+		} else if jid == types.PSAJID {
+			// New messages in the official updates chat aren't bridged because they use a different path,
+			// so drop history as well. This should be removed if the PSA chat gets properly bridged in the future.
+			log.Debug().Stringer("chat_jid", jid).Msg("Skipping PSA in history sync")
+			continue
+		} else if jid == types.MetaAISideChatJID {
+			log.Debug().Stringer("chat_jid", jid).Msg("Skipping Meta AI side chat in history sync")
+			continue
 		} else {
 			totalMessageCount += len(conv.GetMessages())
 		}
-		if jid.Server == types.DefaultUserServer {
-			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, jid)
-			if err != nil {
-				log.Err(err).Stringer("pn", jid).Msg("Failed to get LID for phone number in history sync")
-			} else if lid.IsEmpty() {
+		var historyJID types.JID
+		if jid == types.MetaAIJID {
+			jid = types.NewMetaAIJID
+		} else if jid.Server == types.DefaultUserServer && pnToLID != nil {
+			if lid, ok := pnToLID[jid]; !ok {
 				log.Warn().Stringer("pn", jid).Msg("No LID found for phone number in history sync")
 			} else {
 				log.Debug().
 					Stringer("lid", lid).
 					Stringer("pn", jid).
 					Msg("Rerouting phone number DM to LID in history sync")
+				historyJID = jid
 				jid = lid
 			}
+		} else if jid.Server == types.HiddenUserServer {
+			historyJID = jid
 		}
 		log.UpdateContext(func(c zerolog.Context) zerolog.Context {
 			return c.Stringer("chat_jid", jid)
 		})
 
-		var minTime, maxTime, firstItemTime, lastItemTime time.Time
-		var minTimeIndex, maxTimeIndex int
+		var firstItemTime, lastItemTime time.Time
 
 		ignoredTypes := 0
-		messages := make([]*wadb.HistorySyncMessageTuple, 0, len(conv.GetMessages()))
-		for i, rawMsg := range conv.GetMessages() {
+		rawMessages := conv.GetMessages()
+		messages := make([]*wadb.HistorySyncMessageTuple, 0, len(rawMessages))
+		allowClamp := conv.GetCommentsCount() == 0
+		var newerTS uint64
+		for i, rawMsg := range rawMessages {
 			// Don't store messages that will just be skipped.
 			msgEvt, err := wa.Client.ParseWebMessage(jid, rawMsg.GetMessage())
-			if err != nil {
+			if err != nil && getMessageType(rawMsg.GetMessage().GetMessage()) == "ignore" {
+				ignoredTypes++
+				continue
+			} else if err != nil {
 				log.Warn().Err(err).
 					Int("msg_index", i).
 					Str("msg_id", rawMsg.GetMessage().GetKey().GetID()).
 					Uint64("msg_time_seconds", rawMsg.GetMessage().GetMessageTimestamp()).
+					Stringer("stub_type", rawMsg.GetMessage().GetMessageStubType()).
+					Str("message_type", getMessageType(rawMsg.GetMessage().GetMessage())).
+					Bool("from_me", rawMsg.GetMessage().GetKey().GetFromMe()).
+					Ints32("unknown_fields", shape.ProtoUnknownFields(rawMsg.GetMessage())).
+					Ints32("unknown_key_fields", shape.ProtoUnknownFields(rawMsg.GetMessage().GetKey())).
+					Ints32("unknown_message_fields", shape.ProtoUnknownFields(rawMsg.GetMessage().GetMessage())).
+					Ints32("unknown_wrapper_fields", shape.ProtoUnknownFields(rawMsg)).
+					Ints32("set_fields", shape.ProtoFields(rawMsg.GetMessage())).
+					Ints32("set_key_fields", shape.ProtoFields(rawMsg.GetMessage().GetKey())).
 					Msg("Dropping historical message due to parse error")
 				log.Trace().
 					Any("web_message_info", rawMsg.GetMessage()).
@@ -270,20 +410,30 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 				firstItemTime = msgEvt.Info.Timestamp
 			}
 			lastItemTime = msgEvt.Info.Timestamp
-			if minTime.IsZero() || msgEvt.Info.Timestamp.Before(minTime) {
-				minTime = msgEvt.Info.Timestamp
-				minTimeIndex = i
-			}
-			if maxTime.IsZero() || msgEvt.Info.Timestamp.After(maxTime) {
-				maxTime = msgEvt.Info.Timestamp
-				maxTimeIndex = i
-			}
 
 			msgType := getMessageType(msgEvt.Message)
-			if msgType == "ignore" || strings.HasPrefix(msgType, "unknown_protocol_") {
+			if msgType == "ignore" || strings.HasPrefix(msgType, "unknown_protocol_") || isHistoryHDChild(msgEvt) {
 				ignoredTypes++
 				continue
 			}
+			// Comments (replies) in announcement groups are not ordered by timestamp, so don't clamp them.
+			if rawMsg.GetMessage().GetCommentMetadata().GetCommentParentKey() != nil {
+				allowClamp = false
+			}
+			// WhatsApp has bugs where some random messages will have timestamps decades in the future.
+			// To ensure they don't mess up our ordering, require timestamps of older messages to be
+			// before the previous (newer) message.
+			if currentTS := rawMsg.GetMessage().GetMessageTimestamp(); newerTS > 0 && allowClamp && currentTS > newerTS {
+				log.Warn().
+					Time("current_ts", time.Unix(int64(currentTS), 0)).
+					Time("prev_ts", time.Unix(int64(newerTS), 0)).
+					Int("msg_index", i).
+					Str("msg_id", rawMsg.GetMessage().GetKey().GetID()).
+					Msg("Clamping message timestamp")
+				rawMsg.Message.MessageTimestamp = ptr.Ptr(newerTS)
+				msgEvt.Info.Timestamp = time.Unix(int64(newerTS), 0)
+			}
+			newerTS = rawMsg.GetMessage().GetMessageTimestamp()
 			marshaled, err := proto.Marshal(rawMsg)
 			if err != nil {
 				log.Warn().Err(err).
@@ -298,13 +448,8 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 		log.Debug().
 			Int("wrapped_count", len(messages)).
 			Int("ignored_msg_type_count", ignoredTypes).
-			Time("lowest_time", minTime).
-			Int("lowest_time_index", minTimeIndex).
-			Time("highest_time", maxTime).
-			Int("highest_time_index", maxTimeIndex).
 			Time("first_item_time", firstItemTime).
 			Time("last_item_time", lastItemTime).
-			Bool("highest_time_mismatch", firstItemTime != maxTime).
 			Dict("metadata", zerolog.Dict().
 				Uint32("ephemeral_expiration", conv.GetEphemeralExpiration()).
 				Int64("ephemeral_setting_timestamp", conv.GetEphemeralSettingTimestamp()).
@@ -320,7 +465,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			Msg("Collected messages to save from history sync conversation")
 
 		if len(messages) > 0 {
-			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, conv, maxTime))
+			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, historyJID, conv, firstItemTime))
 			if err != nil {
 				if stopOnError {
 					return fmt.Errorf("failed to save conversation metadata for %s: %w", jid, err)
@@ -356,11 +501,23 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 	return nil
 }
 
+const historySyncQueuedTimeout = 10 * time.Minute
+
 func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 	log := wa.UserLogin.Log.With().
 		Str("action", "create portals from history sync").
 		Logger()
+	defer func() {
+		if v := recover(); v != nil {
+			log.Err(exerrors.RecoverToError(v)).
+				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+				Msg("History sync portal creation panicked")
+		}
+	}()
 	ctx = log.WithContext(ctx)
+	wa.historySyncPortalLock.Lock()
+	gen := wa.historySyncPortalGen
+	wa.historySyncPortalLock.Unlock()
 	limit := wa.Main.Config.HistorySync.MaxInitialConversations
 	loginTS := wa.UserLogin.Metadata.(*waid.UserLoginMetadata).LoggedInAt
 	conversations, err := wa.Main.DB.Conversation.GetRecent(ctx, wa.UserLogin.ID, limit, loginTS)
@@ -392,6 +549,9 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			// We don't currently support new PSAs, so don't bother backfilling them either
 			wg.Done()
 			continue
+		} else if queuedAt, ok := wa.historySyncQueued.Get(conv.ChatJID); ok && time.Since(queuedAt) < historySyncQueuedTimeout {
+			wg.Done()
+			continue
 		}
 		// TODO can the chat info fetch be avoided entirely?
 		select {
@@ -401,7 +561,7 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			return
 		}
 		wrappedInfo, err := wa.getChatInfo(ctx, conv.ChatJID, conv, true)
-		if errors.Is(err, whatsmeow.ErrNotInGroup) || errors.Is(err, whatsmeow.ErrGroupNotFound) {
+		if errors.Is(err, whatsmeow.ErrNotInGroup) || errors.Is(err, whatsmeow.ErrGroupNotFound) || errors.Is(err, ErrNewsletterNotFound) {
 			log.Debug().Err(err).Stringer("chat_jid", conv.ChatJID).
 				Msg("Skipping creating room because the user is not a participant")
 			//err = wa.Main.DB.Message.DeleteAllInChat(ctx, wa.UserLogin.ID, conv.ChatJID)
@@ -432,6 +592,7 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			wg.Done()
 			continue
 		}
+		wa.historySyncQueued.Set(conv.ChatJID, time.Now())
 		res := wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type: bridgev2.RemoteEventChatResync,
@@ -447,6 +608,7 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 					if err != nil {
 						zerolog.Ctx(ctx).Err(err).Msg("Failed to mark conversation as bridged")
 					}
+					wa.historySyncQueued.Delete(conv.ChatJID)
 					wg.Done()
 				},
 			},
@@ -454,13 +616,25 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			LatestMessageTS: conv.LastMessageTimestamp,
 		})
 		if !res.Success {
+			wa.historySyncQueued.Delete(conv.ChatJID)
 			log.Debug().Msg("Cancelling history sync portal creation loop")
 			return
 		}
 	}
 	log.Info().Int("conversation_count", len(conversations)).Msg("Finished creating portals from history sync")
+	wa.historySyncPortalLock.Lock()
+	wa.historySyncPassGen = gen
+	wa.historySyncPortalLock.Unlock()
 	go func() {
 		wg.Wait()
+		if wa.historySyncQueued.Len() > 0 {
+			return
+		}
+		wa.historySyncPortalLock.Lock()
+		defer wa.historySyncPortalLock.Unlock()
+		if wa.historySyncPortalGen != wa.historySyncPassGen {
+			return
+		}
 		wa.UserLogin.Metadata.(*waid.UserLoginMetadata).HistorySyncPortalsNeedCreating = false
 		err = wa.UserLogin.Save(ctx)
 		if err != nil {
@@ -477,6 +651,9 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 	}
 	if portalJID.Server == types.DefaultUserServer {
 		zerolog.Ctx(ctx).Warn().Stringer("portal_jid", portalJID).Msg("FetchMessages called for phone number portal")
+	}
+	if bundle, ok := params.BundledData.(*historyBundle); ok && params.Forward {
+		return wa.convertHistoryBundle(ctx, params.Portal, portalJID, bundle)
 	}
 	var markRead bool
 	var startTime, endTime *time.Time
@@ -499,7 +676,8 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 			endTime = ptr.Ptr(params.AnchorMessage.Timestamp)
 		}
 		if params.Cursor != "" {
-			endTimeUnix, err := strconv.ParseInt(string(params.Cursor), 10, 64)
+			cursorTS, _, _ := strings.Cut(string(params.Cursor), ":")
+			endTimeUnix, err := strconv.ParseInt(cursorTS, 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse cursor: %w", err)
 			}
@@ -516,6 +694,15 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 			anchorID = parsedID.ID
 		}
 	}
+	var lastMessageTS uint64
+	if !params.Forward {
+		lastMessage, err := wa.Main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, params.Portal.PortalKey, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("failed to get last message in portal: %w", err)
+		} else if lastMessage != nil {
+			lastMessageTS = uint64(lastMessage.Timestamp.Unix())
+		}
+	}
 	var hasMore bool
 	if !params.Forward && wa.Main.Config.HistorySync.BackwardsOnDemand {
 		hasMore = conv != nil && ptr.Val(conv.EndOfHistoryTransferType) == waHistorySync.Conversation_COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
@@ -524,7 +711,12 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 	if err != nil {
 		return nil, fmt.Errorf("failed to load messages from database: %w", err)
 	} else if len(messages) == 0 || (len(messages) == 1 && anchorID != "" && messages[0].GetKey().GetID() == anchorID) {
-		wa.deleteHistorySyncMessages(ctx, portalJID, 0, 0)
+		if startTime != nil {
+			wa.deleteHistorySyncMessages(ctx, portalJID, 1<<62, uint64(startTime.Unix()))
+		} else {
+			wa.deleteHistorySyncMessages(ctx, portalJID, lastMessageTS, 0)
+		}
+		hasMore = hasMore && params.AnchorMessage != nil
 		if hasMore && !params.AllowSlowFetch {
 			return &bridgev2.FetchMessagesResponse{
 				MoreRequiresSlowFetch: true,
@@ -532,7 +724,7 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 				Forward:               params.Forward,
 			}, nil
 		} else if hasMore {
-			return wa.fetchMessagesFromPhone(ctx, portalJID, params)
+			return wa.fetchMessagesFromPhone(ctx, portalJID, conv, params)
 		}
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: false,
@@ -551,14 +743,42 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 			}
 		}
 	}
-	resp, err := wa.convertHistorySyncMessages(ctx, params.Portal, portalJID, messages, true)
+	var deleteUpTo uint64
+	if !params.Forward && !hasMore {
+		deleteUpTo = 1 << 62
+		if lastMessageTS != 0 {
+			deleteUpTo = lastMessageTS
+		}
+	}
+	resp, err := wa.convertHistorySyncMessages(ctx, params.Portal, portalJID, messages, true, true, deleteUpTo)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert messages: %w", err)
 	}
+	// TODO might be better to always set true here and let GetBetween return an empty result to mark as false?
 	resp.HasMore = hasMore
 	resp.Forward = params.Forward
+	resp.AggressiveDeduplication = !params.Forward
 	resp.MarkRead = markRead
+	if params.Forward && !markRead && conv != nil && !ptr.Val(conv.MarkedAsUnread) {
+		resp.ReadUpTo = historySyncReadUpTo(resp.Messages, int(ptr.Val(conv.UnreadCount)))
+	}
 	return resp, nil
+}
+
+func historySyncReadUpTo(messages []*bridgev2.BackfillMessage, unreadCount int) time.Time {
+	if unreadCount <= 0 {
+		return time.Time{}
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Sender.IsFromMe {
+			continue
+		}
+		unreadCount--
+		if unreadCount == 0 {
+			return messages[i].Timestamp.Add(-time.Nanosecond)
+		}
+	}
+	return time.Time{}
 }
 
 func (wa *WhatsAppClient) deleteHistorySyncMessages(ctx context.Context, portalJID types.JID, newestTS, oldestTS uint64) {
@@ -593,14 +813,20 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	portalJID types.JID,
 	messages []*waWeb.WebMessageInfo,
 	explodeOnError bool,
+	deleteStored bool,
+	deleteUpTo uint64,
 ) (*bridgev2.FetchMessagesResponse, error) {
+	cli := wa.Client
+	if cli == nil {
+		return nil, bridgev2.ErrNotLoggedIn
+	}
 	oldestTS := messages[len(messages)-1].GetMessageTimestamp()
 	newestTS := messages[0].GetMessageTimestamp()
 	convertedMessages := make([]*bridgev2.BackfillMessage, 0, len(messages))
 	var mediaRequests []*wadb.MediaRequest
 	dups := make(exmaps.Set[networkid.MessageID])
 	for i, msg := range messages {
-		evt, err := wa.Client.ParseWebMessage(portalJID, msg)
+		evt, err := cli.ParseWebMessage(portalJID, msg)
 		if err != nil {
 			if explodeOnError {
 				// This should never happen because the info is already parsed once before being stored in the database
@@ -610,10 +836,21 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 				Int("msg_index", i).
 				Str("msg_id", msg.GetKey().GetID()).
 				Uint64("msg_time_seconds", msg.GetMessageTimestamp()).
+				Stringer("stub_type", msg.GetMessageStubType()).
+				Str("message_type", getMessageType(msg.GetMessage())).
+				Bool("from_me", msg.GetKey().GetFromMe()).
+				Ints32("unknown_fields", shape.ProtoUnknownFields(msg)).
+				Ints32("unknown_key_fields", shape.ProtoUnknownFields(msg.GetKey())).
+				Ints32("unknown_message_fields", shape.ProtoUnknownFields(msg.GetMessage())).
+				Ints32("set_fields", shape.ProtoFields(msg)).
+				Ints32("set_key_fields", shape.ProtoFields(msg.GetKey())).
 				Msg("Dropping historical message due to parse error")
 			zerolog.Ctx(ctx).Trace().
-				Any("web_message_info", msg.GetMessage()).
+				Any("web_message_info", msg).
 				Msg("Content of event that failed to parse")
+			continue
+		}
+		if isHistoryHDChild(evt) {
 			continue
 		}
 		if !explodeOnError {
@@ -625,9 +862,12 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 		if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, false) {
 			return nil, fmt.Errorf("failed to ensure alt JIDs for message %s", evt.Info.ID)
 		}
+		if evt.Info.IsFromMe {
+			wa.addPreviousOwnLID(ctx, evt.Info.Sender)
+		}
 		isViewOnce := evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension
 		converted, mediaReq := wa.convertHistorySyncMessage(
-			ctx, portal, &evt.Info, evt.Message, evt.RawMessage, isViewOnce, msg.Reactions,
+			ctx, cli, portal, &evt.Info, evt.Message, evt.RawMessage, &evt.Info.MessageSource, isViewOnce, msg.Reactions, msg.PollUpdates,
 		)
 		// This is a hack to remove duplicates where the same message is inserted with both the LID and phone number sender
 		// TODO prevent those being inserted in the first place instead of hacking around it here
@@ -644,9 +884,9 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 		Messages: convertedMessages,
 		Cursor:   networkid.PaginationCursor(strconv.FormatUint(oldestTS, 10)),
 		CompleteCallback: func() {
-			// TODO this only deletes after backfilling. If there's no need for backfill after a relogin,
-			//      the messages will be stuck in the database
-			wa.deleteHistorySyncMessages(ctx, portalJID, newestTS, oldestTS)
+			if deleteStored {
+				wa.deleteHistorySyncMessages(ctx, portalJID, max(newestTS, deleteUpTo), oldestTS)
+			}
 			if len(mediaRequests) > 0 {
 				go func(ctx context.Context) {
 					for _, req := range mediaRequests {
@@ -664,29 +904,66 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	}, nil
 }
 
-func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if params.AnchorMessage == nil {
 		return nil, fmt.Errorf("anchor message is required to fetch messages from phone")
 	}
-	parsed, err := waid.ParseMessageID(params.AnchorMessage.ID)
+	anchor := params.AnchorMessage
+	parsed, err := waid.ParseMessageID(anchor.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse anchor message ID: %w", err)
+		anchor, err = wa.Main.Bridge.DB.Message.GetFirstPortalMessageExcludingIDPattern(ctx, params.Portal.PortalKey, "fake:%")
+		if err != nil {
+			return nil, fmt.Errorf("failed to get first non-fake portal message: %w", err)
+		} else if anchor == nil {
+			return &bridgev2.FetchMessagesResponse{}, nil
+		}
+		parsed, err = waid.ParseMessageID(anchor.ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse anchor message ID: %w", err)
+		}
 	}
 
+	requestChat := portalJID
+	if !conv.HistoryChatJID.IsEmpty() {
+		requestChat = conv.HistoryChatJID
+	} else if portalJID.Server == types.HiddenUserServer && parsed.Chat.Server == types.DefaultUserServer {
+		requestChat = parsed.Chat
+	} else if portalJID.Server == types.HiddenUserServer {
+		pn, err := wa.GetStore().LIDs.GetPNForLID(ctx, portalJID)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Stringer("lid", portalJID).Msg("Failed to get phone number for on-demand history sync request")
+		} else if !pn.IsEmpty() {
+			requestChat = pn
+		}
+	}
 	msgID := wa.Client.GenerateMessageID()
-	reqData := wa.Client.BuildHistorySyncRequest(&types.MessageInfo{
+	started, err := wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID)
+	if err != nil {
+		return nil, err
+	} else if !started {
+		return &bridgev2.FetchMessagesResponse{
+			HasMore: true,
+			Pending: true,
+		}, nil
+	}
+	anchorInfo := &types.MessageInfo{
 		MessageSource: types.MessageSource{
-			Chat:     portalJID,
+			Chat:     requestChat,
 			Sender:   parsed.Sender,
 			IsFromMe: wa.IsOwnJID(parsed.Sender),
 			IsGroup:  parsed.Chat.Server == types.GroupServer,
 		},
 		ID:        parsed.ID,
-		Timestamp: params.AnchorMessage.Timestamp,
-	}, 50)
+		Timestamp: anchor.Timestamp,
+	}
+	if cursorAnchor := parseOnDemandAnchorCursor(params.Cursor, requestChat); cursorAnchor != nil && !cursorAnchor.Timestamp.After(anchorInfo.Timestamp) {
+		anchorInfo = cursorAnchor
+	}
+	reqData := wa.Client.BuildHistorySyncRequest(anchorInfo, 50)
 	zerolog.Ctx(ctx).Debug().
 		Str("request_msg_id", msgID).
 		Stringer("portal_jid", portalJID).
+		Stringer("request_chat_jid", requestChat).
 		Any("anchor_msg_parsed", parsed).
 		Any("request_data", reqData).
 		Msg("Sending history sync request")
@@ -695,12 +972,120 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		Peer: true,
 	})
 	if err != nil {
+		wa.onDemandHistorySyncLock.Lock()
+		delete(wa.onDemandHistorySyncRequests, portalJID)
+		wa.onDemandHistorySyncLock.Unlock()
 		return nil, fmt.Errorf("failed to send history sync request: %w", err)
 	}
+	time.AfterFunc(onDemandHistorySyncResponseTimeout, func() {
+		wa.checkOnDemandHistorySyncResponse(portalJID, msgID)
+	})
 	return &bridgev2.FetchMessagesResponse{
 		HasMore: true,
 		Pending: true,
 	}, nil
+}
+
+func makeOnDemandAnchorCursor(msg *waWeb.WebMessageInfo) networkid.PaginationCursor {
+	return networkid.PaginationCursor(fmt.Sprintf("%d:%t:%s", msg.GetMessageTimestamp(), msg.GetKey().GetFromMe(), msg.GetKey().GetID()))
+}
+
+func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, chatJID types.JID) *types.MessageInfo {
+	tsStr, rest, ok := strings.Cut(string(cursor), ":")
+	if !ok {
+		return nil
+	}
+	fromMeStr, msgID, ok := strings.Cut(rest, ":")
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if !ok || err != nil || msgID == "" {
+		return nil
+	}
+	return &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     chatJID,
+			IsFromMe: fromMeStr == "true",
+			IsGroup:  chatJID.Server == types.GroupServer,
+		},
+		ID:        msgID,
+		Timestamp: time.Unix(ts, 0),
+	}
+}
+
+type onDemandHistorySyncRequest struct {
+	ID       types.MessageID
+	SentAt   time.Time
+	Answered bool
+}
+
+const (
+	onDemandHistorySyncRequestTimeout  = 1 * time.Hour
+	onDemandHistorySyncResponseTimeout = 10 * time.Second
+	onDemandHistorySyncFailureLimit    = 10
+	onDemandHistorySyncCooldown        = 2 * time.Hour
+)
+
+func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) (bool, error) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	if time.Now().Before(wa.onDemandHistorySyncDisabledUntil) {
+		zerolog.Ctx(ctx).Debug().
+			Stringer("portal_jid", portalJID).
+			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
+			Msg("Not sending history sync request, too many previous requests went unanswered")
+		return false, bridgev2.RespError(mautrix.MNotFound.WithMessage("On-demand history syncs paused until %s", wa.onDemandHistorySyncDisabledUntil.UTC().Format(time.RFC3339)))
+	} else if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
+		zerolog.Ctx(ctx).Debug().
+			Str("in_flight_request_msg_id", req.ID).
+			Stringer("portal_jid", portalJID).
+			Time("sent_at", req.SentAt).
+			Msg("Not sending history sync request, previous request is still in flight")
+		return false, nil
+	}
+	wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, SentAt: time.Now()}
+	return true, nil
+}
+
+func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, msgID types.MessageID) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	now := time.Now()
+	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; !inFlight || req.ID != msgID || req.Answered || now.Before(wa.onDemandHistorySyncDisabledUntil) {
+		return
+	} else if wa.onDemandHistorySyncFailures == 0 || now.Sub(wa.onDemandHistorySyncFirstFailure) >= onDemandHistorySyncCooldown {
+		wa.onDemandHistorySyncFailures = 0
+		wa.onDemandHistorySyncFirstFailure = now
+	}
+	wa.onDemandHistorySyncFailures++
+	if wa.onDemandHistorySyncFailures >= onDemandHistorySyncFailureLimit {
+		wa.onDemandHistorySyncDisabledUntil = now.Add(onDemandHistorySyncCooldown)
+		wa.onDemandHistorySyncFailures = 0
+		wa.UserLogin.Log.Warn().
+			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
+			Msg("Too many history sync requests went unanswered, pausing on-demand history sync requests")
+	}
+}
+
+func (wa *WhatsAppClient) markOnDemandHistorySyncRequestAnswered(sessionID string) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	for chatJID, req := range wa.onDemandHistorySyncRequests {
+		if req.ID == sessionID {
+			req.Answered = true
+			wa.onDemandHistorySyncRequests[chatJID] = req
+		}
+	}
+	wa.onDemandHistorySyncFailures = 0
+	wa.onDemandHistorySyncDisabledUntil = time.Time{}
+}
+
+func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	for chatJID, req := range wa.onDemandHistorySyncRequests {
+		if req.ID == sessionID {
+			delete(wa.onDemandHistorySyncRequests, chatJID)
+		}
+	}
 }
 
 func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *waHistorySync.HistorySync) {
@@ -715,7 +1100,9 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 			zerolog.Ctx(ctx).Err(err).Str("jid", conv.GetID()).Msg("Failed to parse portal JID")
 			continue
 		}
-		if portalJID.Server == types.DefaultUserServer {
+		if portalJID == types.MetaAIJID {
+			portalJID = types.NewMetaAIJID
+		} else if portalJID.Server == types.DefaultUserServer {
 			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Stringer("lid", portalJID).Msg("Failed to get LID for phone number in on-demand history sync")
@@ -726,6 +1113,10 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 					Stringer("lid", lid).
 					Stringer("pn", portalJID).
 					Msg("Rerouting phone number DM to LID in on-demand history sync")
+				err = wa.Main.DB.Conversation.SetHistoryChatJID(ctx, wa.UserLogin.ID, lid, portalJID)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Stringer("lid", lid).Msg("Failed to save history chat JID for on-demand history sync")
+				}
 				portalJID = lid
 			}
 		}
@@ -756,19 +1147,163 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 					Int("message_count", len(messages)).
 					Stringer("end_of_history_type", conv.GetEndOfHistoryTransferType()).
 					Msg("Converting messages to bridge from on-demand history sync")
-				resp, err := wa.convertHistorySyncMessages(ctx, portal, portalJID, messages, false)
+				resp, err := wa.convertHistorySyncMessages(ctx, portal, portalJID, messages, false, true, 0)
 				if err != nil {
 					return nil, err
 				}
 				resp.HasMore = conv.GetEndOfHistoryTransferType() == waHistorySync.Conversation_COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
+				resp.AggressiveDeduplication = true
+				if len(resp.Messages) == 0 && resp.HasMore {
+					resp.Cursor = makeOnDemandAnchorCursor(messages[len(messages)-1])
+				}
 				return resp, nil
 			},
 		})
 	}
 }
 
+func isHistoryHDChild(evt *events.Message) bool {
+	if evt.Info.ID != evt.SourceWebMsg.GetKey().GetID() {
+		return false
+	}
+	child := evt.Message.GetAssociatedChildMessage().GetMessage()
+	pairedType := cmp.Or(
+		child.GetImageMessage().GetContextInfo().GetPairedMediaType(),
+		child.GetVideoMessage().GetContextInfo().GetPairedMediaType(),
+	)
+	return pairedType == waE2E.ContextInfo_HD_IMAGE_CHILD || pairedType == waE2E.ContextInfo_HD_VIDEO_CHILD
+}
+
+type historyBundle struct {
+	History *waGroupHistory.GroupHistory
+	Sharer  types.JID
+}
+
+func (wa *WhatsAppClient) addHistoryBundleProfile(ctx context.Context, author networkid.UserID, cm *bridgev2.ConvertedMessage) error {
+	ghost, err := wa.Main.Bridge.GetGhostByID(ctx, author)
+	if err != nil {
+		return fmt.Errorf("failed to get ghost for per-message profile: %w", err)
+	}
+	ghost.UpdateInfoIfNecessary(ctx, wa.UserLogin, bridgev2.RemoteEventBackfill)
+	for _, part := range cm.Parts {
+		if part.Content == nil {
+			continue
+		}
+		part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+			ID:          string(ghost.ID),
+			Displayname: ghost.Name,
+			AvatarURL:   &ghost.AvatarMXC,
+		}
+		part.Content.AddPerMessageProfileFallback()
+	}
+	return nil
+}
+
+func (wa *WhatsAppClient) convertHistoryBundle(ctx context.Context, portal *bridgev2.Portal, portalJID types.JID, bundle *historyBundle) (*bridgev2.FetchMessagesResponse, error) {
+	resp, err := wa.convertHistorySyncMessages(ctx, portal, portalJID, bundle.History.GetMessages(), false, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	sharer := wa.makeEventSender(ctx, bundle.Sharer)
+	for _, msg := range resp.Messages {
+		err = wa.addHistoryBundleProfile(ctx, msg.Sender.Sender, msg.ConvertedMessage)
+		if err != nil {
+			return nil, err
+		}
+		for _, part := range msg.Parts {
+			if part.DBMetadata == nil {
+				part.DBMetadata = &waid.MessageMetadata{}
+			}
+			part.DBMetadata.(*waid.MessageMetadata).FromHistoryBundle = true
+		}
+		msg.Sender = sharer
+	}
+	return resp, nil
+}
+
+func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info types.MessageInfo, bundle *waE2E.MessageHistoryBundle) {
+	log := zerolog.Ctx(ctx).With().
+		Str("action", "handle message history bundle").
+		Str("message_id", info.ID).
+		Stringer("chat_jid", info.Chat).
+		Logger()
+	ctx = log.WithContext(ctx)
+	ownJID, ownLID := wa.JID.ToNonAD(), wa.GetLID().ToNonAD()
+	isReceiver := slices.ContainsFunc(bundle.GetMessageHistoryMetadata().GetHistoryReceivers(), func(receiver string) bool {
+		jid, err := types.ParseJID(receiver)
+		return err == nil && (jid.ToNonAD() == ownJID || jid.ToNonAD() == ownLID)
+	})
+	if info.Chat.Server != types.GroupServer || !isReceiver {
+		log.Debug().Msg("Ignoring message history bundle that isn't for us")
+		return
+	}
+	data, err := wa.Client.Download(ctx, bundle)
+	if err != nil {
+		log.Err(err).Msg("Failed to download message history bundle")
+		return
+	}
+	reader, err := zlib.NewReader(bytes.NewReader(data))
+	if err == nil {
+		data, err = io.ReadAll(io.LimitReader(reader, 64*1024*1024+1))
+	}
+	if err == nil && len(data) > 64*1024*1024 {
+		err = fmt.Errorf("message history bundle is too large: %d bytes", len(data))
+	}
+	if err != nil {
+		log.Err(err).Msg("Failed to decompress message history bundle")
+		return
+	}
+	var history waGroupHistory.GroupHistory
+	if err = proto.Unmarshal(data, &history); err != nil {
+		log.Err(err).Msg("Failed to unmarshal message history bundle")
+		return
+	} else if len(history.GetMessages()) == 0 {
+		log.Debug().Msg("Message history bundle is empty")
+		return
+	}
+	history.Messages = slices.DeleteFunc(history.Messages, func(msg *waWeb.WebMessageInfo) bool {
+		return msg.GetKey().GetRemoteJID() != info.Chat.String()
+	})
+	if len(history.Messages) == 0 {
+		log.Debug().Msg("Message history bundle has no messages for this chat")
+		return
+	}
+	sender := info.Sender.String()
+	for _, msg := range history.Messages {
+		if msg.GetKey().GetFromMe() {
+			msg.Key.FromMe = proto.Bool(false)
+			msg.Participant = proto.String(sender)
+		} else if msg.Key != nil && msg.GetParticipant() == "" && msg.Key.GetParticipant() == "" {
+			msg.Key.FromMe = proto.Bool(true)
+		}
+		for _, reaction := range msg.GetReactions() {
+			if reaction.GetKey().GetFromMe() {
+				reaction.Key.FromMe = proto.Bool(false)
+				reaction.Key.Participant = proto.String(sender)
+			} else if reaction.Key != nil && reaction.Key.GetParticipant() == "" {
+				reaction.Key.FromMe = proto.Bool(true)
+			}
+		}
+	}
+	log.Debug().Int("message_count", len(history.Messages)).Msg("Received message history bundle")
+	wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventChatResync,
+			PortalKey:    wa.makeWAPortalKey(info.Chat),
+			CreatePortal: true,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("history_bundle_id", info.ID)
+			},
+		},
+		CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
+			return true, nil
+		},
+		BundledBackfillData: &historyBundle{History: &history, Sharer: info.Sender},
+	})
+}
+
 func (wa *WhatsAppClient) convertHistorySyncMessage(
-	ctx context.Context, portal *bridgev2.Portal, info *types.MessageInfo, msg, rawMsg *waE2E.Message, isViewOnce bool, reactions []*waWeb.Reaction,
+	ctx context.Context, cli *whatsmeow.Client, portal *bridgev2.Portal, info *types.MessageInfo, msg, rawMsg *waE2E.Message, origSource *types.MessageSource, isViewOnce bool, reactions []*waWeb.Reaction, pollUpdates []*waWeb.PollUpdate,
 ) (*bridgev2.BackfillMessage, *wadb.MediaRequest) {
 	// New messages turn these into edits, but in backfill we only have the last version,
 	// so no need to do the edit thing. Instead, just unwrap the message.
@@ -779,7 +1314,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessage(
 	intent := wa.Main.Bridge.Bot
 	msgID := waid.MakeMessageIDWithAltSender(info.Chat, info.Sender, info.SenderAlt, info.ID)
 	wrapped := &bridgev2.BackfillMessage{
-		ConvertedMessage: wa.Main.MsgConv.ToMatrix(ctx, portal, wa.Client, intent, msg, rawMsg, info, nil, isViewOnce, true, nil),
+		ConvertedMessage: wa.Main.MsgConv.ToMatrix(ctx, portal, cli, intent, msg, rawMsg, info, origSource, isViewOnce, true, nil),
 		Sender:           wa.makeEventSender(ctx, pickLID(info.Sender, info.SenderAlt)),
 		ID:               msgID,
 		TxnID:            networkid.TransactionID(msgID),
@@ -807,5 +1342,56 @@ func (wa *WhatsAppClient) convertHistorySyncMessage(
 			Emoji:      reaction.GetText(),
 		})
 	}
+	if len(pollUpdates) > 0 && len(wrapped.Parts) > 0 && wrapped.Parts[0].Type == event.EventUnstablePollStart {
+		wrapped.PollVotes = wa.convertHistorySyncPollVotes(ctx, info, pollUpdates)
+	}
 	return wrapped, mediaReq
+}
+
+func (wa *WhatsAppClient) convertHistorySyncPollVotes(ctx context.Context, info *types.MessageInfo, updates []*waWeb.PollUpdate) []*bridgev2.BackfillPollVote {
+	votes := make([]*bridgev2.BackfillPollVote, 0, len(updates))
+	for _, update := range updates {
+		key := update.GetPollUpdateMessageKey()
+		if update.GetVote() == nil || key.GetID() == "" {
+			continue
+		}
+		var sender, senderAlt types.JID
+		if key.GetFromMe() {
+			// Same sender as whatsmeow's ParseWebMessage, so the ID matches the vote if it was bridged live.
+			if info.Chat.Server == types.HiddenUserServer {
+				sender = wa.GetLID()
+			} else {
+				sender = wa.JID.ToNonAD()
+				senderAlt = wa.GetLID()
+			}
+		} else if key.GetParticipant() != "" {
+			sender, _ = types.ParseJID(key.GetParticipant())
+		} else if info.Chat.Server == types.DefaultUserServer || info.Chat.Server == types.HiddenUserServer || info.Chat.Server == types.BotServer {
+			sender = info.Chat
+		}
+		if sender.IsEmpty() {
+			continue
+		}
+		sender = sender.ToNonAD()
+		if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
+			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, sender)
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Stringer("pn", sender).Msg("Failed to get LID for poll voter in history sync")
+			} else if !lid.IsEmpty() {
+				senderAlt = lid
+			}
+		}
+		answers := exslices.CastFunc(update.GetVote().GetSelectedOptions(), hex.EncodeToString)
+		var ts time.Time
+		if update.GetSenderTimestampMS() > 0 {
+			ts = time.UnixMilli(update.GetSenderTimestampMS())
+		}
+		votes = append(votes, &bridgev2.BackfillPollVote{
+			ID:        waid.MakeMessageIDWithAltSender(info.Chat, sender, senderAlt, key.GetID()),
+			Timestamp: ts,
+			Sender:    wa.makeEventSender(ctx, pickLID(sender, senderAlt)),
+			Answers:   answers,
+		})
+	}
+	return votes
 }

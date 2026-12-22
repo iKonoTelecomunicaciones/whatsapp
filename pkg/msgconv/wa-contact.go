@@ -19,11 +19,13 @@ package msgconv
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/whatsmeow/proto/waE2E"
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/ptr"
 )
 
 func (mc *MessageConverter) convertContactMessage(ctx context.Context, msg *waE2E.ContactMessage) (part *bridgev2.ConvertedMessagePart, contextInfo *waE2E.ContextInfo) {
@@ -65,11 +67,17 @@ func (mc *MessageConverter) convertContactMessage(ctx context.Context, msg *waE2
 }
 
 func (mc *MessageConverter) convertContactsArrayMessage(ctx context.Context, msg *waE2E.ContactsArrayMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
-	return &bridgev2.ConvertedMessagePart{
-		Type: event.EventMessage,
-		Content: &event.MessageEventContent{
-			MsgType: event.MsgNotice,
-			Body:    "Contact array messages are not yet supported",
-		},
-	}, msg.GetContextInfo()
+	name := msg.GetDisplayName()
+	if len(name) == 0 {
+		name = fmt.Sprintf("%d contacts", len(msg.GetContacts()))
+	}
+	vcards := make([]string, len(msg.GetContacts()))
+	for i, contact := range msg.GetContacts() {
+		vcards[i] = strings.TrimSpace(contact.GetVcard())
+	}
+	part, _ := mc.convertContactMessage(ctx, &waE2E.ContactMessage{
+		DisplayName: &name,
+		Vcard:       ptr.Ptr(strings.Join(vcards, "\n")),
+	})
+	return part, msg.GetContextInfo()
 }

@@ -108,7 +108,7 @@ func KeyToMessageID(ctx context.Context, client *whatsmeow.Client, chat, sender 
 				sender.Server = types.DefaultUserServer
 			}
 		} else if chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer || chat.Server == types.BotServer {
-			if sender.User == client.Store.GetJID().User || sender.User == client.Store.GetLID().User {
+			if sender.User == getStore(client).GetJID().User || sender.User == getStore(client).GetLID().User {
 				// Message key is not from the sender, but message sender (containing key) is me,
 				// so message key sender is the other user in the DM
 				sender = chat
@@ -116,9 +116,9 @@ func KeyToMessageID(ctx context.Context, client *whatsmeow.Client, chat, sender 
 				// Message key is not from the sender, but message sender (containing key) is not me,
 				// so message key sender is me
 				if chat.Server == types.HiddenUserServer {
-					sender = client.Store.GetLID().ToNonAD()
+					sender = getStore(client).GetLID().ToNonAD()
 				} else {
-					sender = client.Store.GetJID().ToNonAD()
+					sender = getStore(client).GetJID().ToNonAD()
 				}
 			}
 		} else {
@@ -141,10 +141,12 @@ func KeyToMessageID(ctx context.Context, client *whatsmeow.Client, chat, sender 
 	return waid.MakeMessageID(chat, sender, key.GetID())
 }
 
-var failedPollUpdatePart = &bridgev2.ConvertedMessagePart{
-	Type:       event.EventUnstablePollResponse,
-	Content:    &event.MessageEventContent{},
-	DontBridge: true,
+func makeFailedPollUpdatePart() *bridgev2.ConvertedMessagePart {
+	return &bridgev2.ConvertedMessagePart{
+		Type:       event.EventUnstablePollResponse,
+		Content:    &event.MessageEventContent{},
+		DontBridge: true,
+	}
 }
 
 func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PollUpdateMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
@@ -153,10 +155,10 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 	pollMessage, err := mc.Bridge.DB.Message.GetPartByID(ctx, getPortal(ctx).Receiver, pollMessageID, "")
 	if err != nil {
 		log.Err(err).Msg("Failed to get poll update target message")
-		return failedPollUpdatePart, nil
+		return makeFailedPollUpdatePart(), nil
 	} else if pollMessage == nil {
 		log.Warn().Str("target_message_id", string(pollMessageID)).Msg("Poll update target message not found")
-		return failedPollUpdatePart, nil
+		return makeFailedPollUpdatePart(), nil
 	}
 	vote, err := getClient(ctx).DecryptPollVote(ctx, &events.Message{
 		Info:    *info,
@@ -164,7 +166,7 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 	})
 	if err != nil {
 		log.Err(err).Msg("Failed to decrypt vote message")
-		return failedPollUpdatePart, nil
+		return makeFailedPollUpdatePart(), nil
 	}
 
 	selectedHashes := make([]string, len(vote.GetSelectedOptions()))
@@ -172,7 +174,7 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 		mappedAnswers, err := mc.DB.PollOption.GetIDs(ctx, pollMessage.MXID, vote.GetSelectedOptions())
 		if err != nil {
 			log.Err(err).Msg("Failed to get poll option IDs")
-			return failedPollUpdatePart, nil
+			return makeFailedPollUpdatePart(), nil
 		}
 		for i, opt := range vote.GetSelectedOptions() {
 			if len(opt) != 32 {

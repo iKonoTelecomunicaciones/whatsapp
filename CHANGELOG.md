@@ -1,3 +1,99 @@
+# v26.12
+
+* Added fallback for buttons in native flow messages from WhatsApp.
+* Added fallback text for payment messages.
+* Added support for sending `@room` mentions to WhatsApp.
+* Added placeholder message for unavailable messages in restricted chats.
+* Added support for bridging mark as unread from WhatsApp.
+* Added support for generating thumbnails for videos when sending to WhatsApp,
+  even if the Matrix event doesn't include one.
+* Added support for spoiler flags in media messages from WhatsApp.
+* Added support for bridging sound stickers from WhatsApp.
+* Switched forwarded messages to use [MSC4553].
+* Moved proxy URL config to top level config shared with bridgev2.
+* Changed history sync to ignore HD media duplicates.
+* Changed Matrix caption edit handling to not unnecessarily reupload media,
+  as WhatsApp clients don't allow editing the media anyway.
+* Stopped bridging Meta AI side chat which is never decryptable.
+* Fixed weirdly encoded mp4 videos being unplayable on WhatsApp by remuxing them
+  before sending.
+* Fixed converted stickers from WhatsApp having incorrect file info.
+* Fixed some bot rich response messages failing to parse and being bridged as
+  unrecognized messages.
+
+[MSC4553]: https://github.com/matrix-org/matrix-spec-proposals/pull/4553
+
+# v26.11
+
+* Added indication of which message is being pinned in the pin notice.
+* Added command to reset app state in case mute/archive/etc bridging is broken.
+* Added static location message as fallback for live location share starts.
+* Added migration to remove phone number ghosts that accidentally joined some
+  DMs after LID migration.
+* Added support for encrypting direct media with FLOE ([MSC4571]).
+* Changed backfill to drop messages in the official WhatsApp updates chat,
+  as new messages aren't bridged either.
+* Changed chat delete event handling to ignore the event if there are newer
+  messages than specified in the event.
+* Changed stream replaced and client outdated errors to not auto-reconnect even
+  if unknown error auto-reconnect is enabled in the config.
+* Moved Meta AI chats to use the bot JID instead of the old phone number.
+* Removed separate message for start of albums from WhatsApp.
+* Improved long message cut-off logic to avoid messages failing to bridge.
+* Fixed some direct media IDs using the wrong user ID and failing if the media
+  has to be requested from the phone.
+* Fixed backfill not deleting locally stored history sync fully in some cases.
+* Fixed handling ADV secret rotation during login.
+* Fixed backfill not treating messages sent with a previous phone number as own
+  messages.
+* Fixed media retry edits being sent as the wrong user if the original was sent
+  with a phone number ghost.
+
+[MSC4571]: https://github.com/matrix-org/matrix-spec-proposals/pull/4571
+
+# v26.10
+
+* Added support for new rich response messages used by the Muse AI bot.
+* Added support for bridging custom profile set for Muse.
+* Added automatic one-time resync of keys needed to decrypt Muse messages.
+* Added support for blocking and unblocking users on WhatsApp.
+* Added support for contact array messages (thanks to [@voska] in [#961]).
+* Added partial support for filling quoted message when sending replies to
+  WhatsApp.
+* Changed undecryptable message resends to only bridge as edits and never as new
+  messages, to avoid races if the message was deleted before the resend.
+* Changed login to wait for OTKs to be successfully uploaded, as the login will
+  fail if the bridge is stopped before that point.
+* Changed chat info syncing to not bridge mute status if app state sync is
+  failing.
+* Changed power levels to allow poll votes in read-only groups even if the room
+  is encrypted.
+* Fixed backfilled media retries not getting sent if configured for local time.
+* Fixed "delete for me" from WhatsApp not being bridged correctly in DMs.
+* Fixed very long WhatsApp messages not being bridged.
+* Fixed document message caption edits not being handled correctly.
+
+[@voska]: https://github.com/voska
+[#961]: https://github.com/mautrix/whatsapp/pull/961
+
+# v26.09
+
+* Bumped minimum Go version to 1.26.
+* Added option to limit eager member sync in group chat portals.
+* Added option to fetch avatars lazily when using direct media.
+* Added one-time migration to ensure LID ghost avatars are consistent with the
+  old phone number ghosts.
+* Fixed the resolve identifier command and API not returning any user info for
+  users who hadn't previously been encountered.
+* Fixed group portal power levels to always allow poll responses.
+* Fixed handling history sync events where the phone sends nonsensical
+  timestamps.
+* Fixed handling edits to HD media captions.
+* Fixed handling bridging own read receipts from the native apps in channels.
+* Fixed decrypting messages from the new Muse AI bot
+  * May require resyncing app state using `!wa sync appstate regular_high`.
+  * The message contents aren't supported yet.
+
 # v26.08
 
 * Switched direct chats to use LIDs instead of phone numbers.
